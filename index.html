@@ -31,6 +31,8 @@
     background:var(--navy);z-index:10;
   }
   header .emblem{width:34px;height:34px;flex:0 0 34px;border-radius:9px}
+  header .sair{margin:0 0 0 auto;width:auto;flex:0 0 auto;padding:8px 14px;
+    font-size:13px;background:transparent;border:1px solid var(--line);color:var(--mute)}
   header h1{font-size:17px;margin:0;letter-spacing:.3px;font-weight:650}
   header small{display:block;color:var(--mute);font-weight:400;font-size:12px}
   main{padding:16px}
@@ -210,22 +212,21 @@
     <h1>SAMU Estoque</h1>
     <small id="ctx">Carregando…</small>
   </div>
+  <button id="btnSair" class="sair hide" onclick="logout()" title="Sair">Sair</button>
 </header>
 
 <main>
-  <!-- ===== CONFIGURAÇÃO (primeiro acesso) ===== -->
+  <!-- ===== LOGIN ===== -->
   <section id="pg-cfg" class="hide">
     <div class="card">
-      <h2>Configuração</h2>
-      <label>URL do Supabase</label>
-      <input id="cfgUrl" placeholder="https://xxxx.supabase.co">
-      <label>Chave anon (pública)</label>
-      <input id="cfgKey" placeholder="eyJ...">
-      <label>Endereço de estoque (id_addrees)</label>
-      <input id="cfgAddr" type="number" placeholder="1">
-      <label>Seu nome</label>
-      <input id="cfgUser" placeholder="Ex: Bruno">
-      <button onclick="saveCfg()">Salvar e entrar</button>
+      <h2>Entrar</h2>
+      <label>E-mail</label>
+      <input id="logEmail" type="email" inputmode="email" autocomplete="username" placeholder="voce@exemplo.com">
+      <label>Senha</label>
+      <input id="logSenha" type="password" autocomplete="current-password" placeholder="sua senha"
+             onkeydown="if(event.key==='Enter')fazLogin()">
+      <button id="btnLogin" onclick="fazLogin()">Entrar</button>
+      <div id="logErro" class="hint-val hide"></div>
     </div>
   </section>
 
@@ -327,7 +328,7 @@
   </div>
 </div>
 
-<nav>
+<nav id="navbar">
   <button id="t-in"   class="on" onclick="go('in')"><i>+</i>Entrada</button>
   <button id="t-out"  onclick="go('out')"><i>−</i>Baixa</button>
   <button id="t-list" onclick="go('list')"><i>▤</i>Estoque</button>
@@ -336,37 +337,116 @@
 
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <script>
-/* ---------- configuração salva no aparelho ---------- */
-let CFG = JSON.parse(localStorage.getItem('samu_cfg') || 'null');
+/* ====================================================================
+   CONFIGURAÇÃO FIXA DO PROJETO  (troque pelos seus valores uma vez)
+   A chave anon aqui é segura: sem login ela não acessa nada (RLS exige
+   usuário autenticado). O operador só informa e-mail e senha.
+   ==================================================================== */
+const SUPA_URL = "https://SEU_PROJETO.supabase.co";   // <-- sua Project URL (sem barra no fim)
+const SUPA_ANON = "COLE_SUA_CHAVE_ANON_AQUI";          // <-- sua chave anon (pública)
 
-function saveCfg(){
-  const c = {
-    url : cfgUrl.value.trim().replace(/\/$/,''),
-    key : cfgKey.value.trim(),
-    addr: parseInt(cfgAddr.value),
-    user: cfgUser.value.trim() || 'operador'
-  };
-  if(!c.url || !c.key || !c.addr){ toast('Preencha URL, chave e endereço.','err'); return; }
-  localStorage.setItem('samu_cfg', JSON.stringify(c));
-  CFG = c; boot();
+/* CFG agora é montado após o login, a partir do perfil do usuário */
+let CFG = null;              // { addr, user, email, id_tguser }
+let SESSAO = null;           // { access_token, refresh_token, user } do Supabase Auth
+
+/* ---------- Supabase Auth (login por e-mail/senha) ---------- */
+async function authLogin(email, senha){
+  const r = await fetch(SUPA_URL + '/auth/v1/token?grant_type=password', {
+    method:'POST',
+    headers:{ 'apikey': SUPA_ANON, 'Content-Type':'application/json' },
+    body: JSON.stringify({ email, password: senha })
+  });
+  const data = await r.json();
+  if(!r.ok) throw new Error(data.error_description || data.msg || 'Falha no login');
+  return data;   // access_token, refresh_token, user, ...
 }
 
-/* ---------- chamadas ao Supabase ---------- */
+async function authRefresh(refresh_token){
+  const r = await fetch(SUPA_URL + '/auth/v1/token?grant_type=refresh_token', {
+    method:'POST',
+    headers:{ 'apikey': SUPA_ANON, 'Content-Type':'application/json' },
+    body: JSON.stringify({ refresh_token })
+  });
+  if(!r.ok) throw new Error('sessão expirada');
+  return await r.json();
+}
+
+/* ---------- chamadas ao Supabase (com o token do usuário logado) ---------- */
 async function api(path, opt={}){
-  const r = await fetch(CFG.url + '/rest/v1/' + path, {
+  const token = SESSAO ? SESSAO.access_token : SUPA_ANON;
+  let r = await fetch(SUPA_URL + '/rest/v1/' + path, {
     ...opt,
     headers:{
-      'apikey': CFG.key,
-      'Authorization': 'Bearer ' + CFG.key,
+      'apikey': SUPA_ANON,
+      'Authorization': 'Bearer ' + token,
       'Content-Type': 'application/json',
       ...(opt.headers||{})
     }
   });
+  // token expirou? tenta renovar uma vez e repete
+  if(r.status === 401 && SESSAO && SESSAO.refresh_token){
+    try{
+      const nova = await authRefresh(SESSAO.refresh_token);
+      SESSAO = nova; salvaSessao(nova);
+      r = await fetch(SUPA_URL + '/rest/v1/' + path, {
+        ...opt,
+        headers:{ 'apikey': SUPA_ANON, 'Authorization':'Bearer '+nova.access_token,
+                  'Content-Type':'application/json', ...(opt.headers||{}) }
+      });
+    }catch(e){ logout(); throw new Error('Sessão expirada. Entre novamente.'); }
+  }
   if(!r.ok) throw new Error(await r.text());
   const t = await r.text();
   return t ? JSON.parse(t) : null;
 }
 const rpc = (fn, body) => api('rpc/' + fn, {method:'POST', body:JSON.stringify(body)});
+
+/* ---------- sessão guardada no aparelho ---------- */
+function salvaSessao(s){ localStorage.setItem('samu_sessao', JSON.stringify(s)); }
+function leSessao(){ try{ return JSON.parse(localStorage.getItem('samu_sessao')||'null'); }catch(e){ return null; } }
+
+async function fazLogin(){
+  const email = document.getElementById('logEmail').value.trim();
+  const senha = document.getElementById('logSenha').value;
+  const erro  = document.getElementById('logErro');
+  const btn   = document.getElementById('btnLogin');
+  erro.classList.add('hide');
+  if(!email || !senha){ erro.textContent='Informe e-mail e senha.'; erro.classList.remove('hide'); return; }
+  btn.disabled = true; btn.textContent = 'Entrando…';
+  try{
+    const s = await authLogin(email, senha);
+    SESSAO = s; salvaSessao(s);
+    await carregaPerfil();           // busca id_addrees e nome do perfil
+    document.getElementById('logSenha').value = '';
+    boot();
+  }catch(e){
+    erro.textContent = 'E-mail ou senha incorretos.';
+    erro.classList.remove('hide');
+  }finally{
+    btn.disabled = false; btn.textContent = 'Entrar';
+  }
+}
+
+/* busca o perfil do usuário logado (id_addrees + nome) na tabela TBLAppUser */
+async function carregaPerfil(){
+  const uid = SESSAO.user.id;
+  const perfil = await api(`TBLAppUser?auth_uid=eq.${uid}&select=nome,id_addrees&limit=1`);
+  if(!perfil || !perfil.length){
+    throw new Error('perfil não encontrado');
+  }
+  CFG = {
+    addr : perfil[0].id_addrees,
+    user : perfil[0].nome || SESSAO.user.email,
+    email: SESSAO.user.email
+  };
+}
+
+function logout(){
+  SESSAO = null; CFG = null;
+  localStorage.removeItem('samu_sessao');
+  go('cfg');
+  document.getElementById('ctx').textContent = 'Entre para começar';
+}
 
 /* ---------- navegação ---------- */
 function go(p){
@@ -376,6 +456,8 @@ function go(p){
   });
   document.getElementById('pg-'+p).classList.remove('hide');
   const t=document.getElementById('t-'+p); if(t) t.classList.add('on');
+  // esconde a barra inferior na tela de login
+  document.getElementById('navbar').classList.toggle('hide', p==='cfg');
   if(p==='list') loadEstoque();
   if(p==='venc') loadVenc();
 }
@@ -956,10 +1038,29 @@ function tiraSplash(){
 
 /* ---------- início ---------- */
 async function boot(){
-  if(!CFG){ go('cfg'); document.getElementById('ctx').textContent='Configure o acesso'; tiraSplash(); return; }
+  // sem perfil carregado ainda: ou não logou, ou precisa restaurar sessão
+  if(!CFG){
+    const s = leSessao();
+    if(s && s.refresh_token){
+      try{
+        // renova o token para garantir que a sessão ainda é válida
+        SESSAO = await authRefresh(s.refresh_token);
+        salvaSessao(SESSAO);
+        await carregaPerfil();
+      }catch(e){
+        SESSAO = null; CFG = null;
+        go('cfg'); document.getElementById('ctx').textContent='Entre para começar';
+        tiraSplash(); return;
+      }
+    } else {
+      go('cfg'); document.getElementById('ctx').textContent='Entre para começar';
+      tiraSplash(); return;
+    }
+  }
   document.getElementById('ctx').textContent = CFG.user + ' · estoque ' + CFG.addr;
+  document.getElementById('btnSair').classList.remove('hide');
   try{ await loadProdutos(); go('in'); checaVencimentos(true); agendaAvisos(); }
-  catch(e){ toast('Não deu para conectar ao banco. Revise a configuração.','err'); go('cfg'); }
+  catch(e){ toast('Não deu para carregar. Verifique sua conexão.','err'); }
   finally{ tiraSplash(); }
 }
 boot();
