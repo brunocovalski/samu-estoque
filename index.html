@@ -33,6 +33,12 @@
   header .emblem{width:34px;height:34px;flex:0 0 34px;border-radius:9px}
   header .sair{margin:0 0 0 auto;width:auto;flex:0 0 auto;padding:8px 14px;
     font-size:13px;background:transparent;border:1px solid var(--line);color:var(--mute)}
+  /* barra do seletor de estoque */
+  .barra-est{display:none;align-items:center;gap:10px;padding:10px 16px;
+    border-bottom:1px solid var(--line);background:#0E2647;font-size:13px;color:var(--mute)}
+  .barra-est.on{display:flex}
+  .barra-est select{flex:1;width:auto;padding:9px 12px;font-size:14px;
+    background:#0B1F3A;border:1px solid var(--line);border-radius:8px;color:var(--ink)}
   header h1{font-size:17px;margin:0;letter-spacing:.3px;font-weight:650}
   header small{display:block;color:var(--mute);font-weight:400;font-size:12px}
   main{padding:16px}
@@ -214,6 +220,12 @@
   </div>
   <button id="btnSair" class="sair hide" onclick="logout()" title="Sair">Sair</button>
 </header>
+
+<!-- seletor de estoque (só aparece se o usuário tem mais de um) -->
+<div id="barraEstoque" class="barra-est">
+  <span>Estoque:</span>
+  <select id="selEstoque" class="hide" onchange="trocaEstoque(this.value)"></select>
+</div>
 
 <main>
   <!-- ===== LOGIN ===== -->
@@ -427,23 +439,85 @@ async function fazLogin(){
   }
 }
 
-/* busca o perfil do usuário logado (id_addrees + nome) na tabela TBLAppUser */
+/* busca o perfil do usuário logado (nome, estoque padrão e a LISTA de
+   estoques permitidos) para montar o CFG e o seletor de estoque */
 async function carregaPerfil(){
   const uid = SESSAO.user.id;
   const perfil = await api(`TBLAppUser?auth_uid=eq.${uid}&select=nome,id_addrees&limit=1`);
   if(!perfil || !perfil.length){
     throw new Error('perfil não encontrado');
   }
+  // estoques que este usuário pode acessar (com o nome de cada um)
+  const vinc = await api(
+    `TBLAppUserAddrees?auth_uid=eq.${uid}` +
+    `&select=id_addrees,TBLAddrees(name)&order=id_addrees`
+  );
+  let estoques = (vinc||[]).map(v=>({
+    addr: v.id_addrees,
+    nome: (v.TBLAddrees && v.TBLAddrees.name) || ('Estoque ' + v.id_addrees)
+  }));
+  // se não houver vínculos cadastrados, usa o estoque padrão do perfil
+  if(!estoques.length && perfil[0].id_addrees){
+    estoques = [{ addr: perfil[0].id_addrees, nome: 'Estoque ' + perfil[0].id_addrees }];
+  }
+  if(!estoques.length){
+    throw new Error('nenhum estoque vinculado ao usuário');
+  }
+  // estoque ativo: o padrão do perfil, se estiver entre os permitidos; senão o primeiro
+  const padrao = estoques.find(e=> e.addr === perfil[0].id_addrees) || estoques[0];
+
   CFG = {
-    addr : perfil[0].id_addrees,
-    user : perfil[0].nome || SESSAO.user.email,
-    email: SESSAO.user.email
+    addr     : padrao.addr,
+    addrNome : padrao.nome,
+    user     : perfil[0].nome || SESSAO.user.email,
+    email    : SESSAO.user.email,
+    estoques : estoques            // lista para o seletor
   };
+}
+
+/* troca o estoque ativo (quando o usuário tem mais de um) */
+async function trocaEstoque(novoAddr){
+  const e = CFG.estoques.find(x=> x.addr === Number(novoAddr));
+  if(!e) return;
+  CFG.addr = e.addr; CFG.addrNome = e.nome;
+  atualizaCtx();
+  // recarrega o que depende do estoque
+  try{
+    await loadProdutos();
+    fecharTudo();
+    go('in');
+    checaVencimentos(true);
+    toast('Estoque alterado para ' + e.nome + '.','ok');
+  }catch(err){ toast('Não deu para trocar de estoque.','err'); }
+}
+
+/* fecha overlays/sugestões ao trocar de contexto */
+function fecharTudo(){
+  fechaSug(); fechaSugOut && fechaSugOut();
+  document.getElementById('outInfo') && document.getElementById('outInfo').classList.add('hide');
+}
+
+/* atualiza o texto do cabeçalho e o seletor de estoque */
+function atualizaCtx(){
+  document.getElementById('ctx').textContent = CFG.user + ' · ' + CFG.addrNome;
+  const sel = document.getElementById('selEstoque');
+  const barra = document.getElementById('barraEstoque');
+  if(CFG.estoques.length > 1){
+    sel.innerHTML = CFG.estoques.map(e=>
+      `<option value="${e.addr}" ${e.addr===CFG.addr?'selected':''}>${e.nome}</option>`).join('');
+    sel.classList.remove('hide');
+    barra.classList.add('on');
+  } else {
+    sel.classList.add('hide');
+    barra.classList.remove('on');
+  }
 }
 
 function logout(){
   SESSAO = null; CFG = null;
   localStorage.removeItem('samu_sessao');
+  document.getElementById('barraEstoque').classList.remove('on');
+  document.getElementById('btnSair').classList.add('hide');
   go('cfg');
   document.getElementById('ctx').textContent = 'Entre para começar';
 }
@@ -1057,7 +1131,7 @@ async function boot(){
       tiraSplash(); return;
     }
   }
-  document.getElementById('ctx').textContent = CFG.user + ' · estoque ' + CFG.addr;
+  atualizaCtx();
   document.getElementById('btnSair').classList.remove('hide');
   try{ await loadProdutos(); go('in'); checaVencimentos(true); agendaAvisos(); }
   catch(e){ toast('Não deu para carregar. Verifique sua conexão.','err'); }
